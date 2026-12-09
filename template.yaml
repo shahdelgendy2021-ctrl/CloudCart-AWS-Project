@@ -5,6 +5,23 @@ Parameters:
   Stage:
     Type: String
     Default: prod
+    AllowedPattern: '^[a-z0-9]+$'
+  AlarmEmail:
+    Type: String
+    Default: ''
+    Description: Optional email address subscribed to CloudWatch alarm notifications (leave empty to skip).
+Conditions:
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, '']]
+Globals:
+  Function:
+    CodeUri: backend/
+    Runtime: nodejs22.x
+    Architectures: [arm64]
+    MemorySize: 256
+    Tracing: Active
+    Environment:
+      Variables:
+        NODE_OPTIONS: --enable-source-maps
 Resources:
   ProductsTable:
     Type: AWS::DynamoDB::Table
@@ -13,6 +30,7 @@ Resources:
       AttributeDefinitions: [{AttributeName: productId, AttributeType: S}]
       KeySchema: [{AttributeName: productId, KeyType: HASH}]
       SSESpecification: {SSEEnabled: true}
+      PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: true}
   OrdersTable:
     Type: AWS::DynamoDB::Table
     Properties:
@@ -24,12 +42,34 @@ Resources:
         - {AttributeName: userId, KeyType: HASH}
         - {AttributeName: orderId, KeyType: RANGE}
       SSESpecification: {SSEEnabled: true}
+      PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: true}
+  OrderDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
   OrderQueue:
     Type: AWS::SQS::Queue
     Properties:
-      VisibilityTimeout: 60
+      # Must be >= 6x the worker timeout (30s) per AWS guidance for Lambda event sources.
+      VisibilityTimeout: 180
       MessageRetentionPeriod: 345600
       SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt OrderDeadLetterQueue.Arn
+        maxReceiveCount: 3
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub cloudcart-alarms-${Stage}
+      KmsMasterKeyId: alias/aws/sns
+  AlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
   UserPool:
     Type: AWS::Cognito::UserPool
     Properties:
@@ -53,16 +93,46 @@ Resources:
       GenerateSecret: false
       ExplicitAuthFlows: [ALLOW_USER_SRP_AUTH, ALLOW_USER_PASSWORD_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
       PreventUserExistenceErrors: ENABLED
+  AdminsGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: Admins
+      Description: Store administrators allowed to create products
+      UserPoolId: !Ref UserPool
   Api:
     Type: AWS::Serverless::Api
     Properties:
+      Name: !Sub '${AWS::StackName}-api'
       StageName: !Ref Stage
+      TracingEnabled: true
+      MethodSettings:
+        - ResourcePath: '/*'
+          HttpMethod: '*'
+          # Basic rate limiting to protect the backend and the bill.
+          ThrottlingRateLimit: 50
+          ThrottlingBurstLimit: 100
+          MetricsEnabled: true
       Cors:
         AllowMethods: "'GET,POST,OPTIONS'"
         AllowHeaders: "'Content-Type,Authorization'"
         AllowOrigin: "'*'"
+      GatewayResponses:
+        # Ensure auth/throttle errors produced by API Gateway itself carry CORS headers,
+        # otherwise the browser reports an opaque CORS error instead of 401/403/429.
+        DEFAULT_4XX:
+          ResponseParameters:
+            Headers:
+              Access-Control-Allow-Origin: "'*'"
+              Access-Control-Allow-Headers: "'Content-Type,Authorization'"
+        DEFAULT_5XX:
+          ResponseParameters:
+            Headers:
+              Access-Control-Allow-Origin: "'*'"
+              Access-Control-Allow-Headers: "'Content-Type,Authorization'"
       Auth:
         DefaultAuthorizer: CognitoAuthorizer
+        # CORS preflight (OPTIONS) requests never carry a token, so they must not be authorised.
+        AddDefaultAuthorizerToCorsPreflight: false
         Authorizers:
           CognitoAuthorizer:
             UserPoolArn: !GetAtt UserPool.Arn
@@ -131,11 +201,8 @@ Resources:
   ListProductsFunction:
     Type: AWS::Serverless::Function
     Properties:
-      CodeUri: backend/
       Handler: src/handlers/list-products.handler
-      Runtime: nodejs22.x
       Timeout: 10
-      MemorySize: 256
       Environment: {Variables: {PRODUCTS_TABLE: !Ref ProductsTable}}
       Policies:
         - DynamoDBReadPolicy: {TableName: !Ref ProductsTable}
@@ -146,11 +213,8 @@ Resources:
   CreateOrderFunction:
     Type: AWS::Serverless::Function
     Properties:
-      CodeUri: backend/
       Handler: src/handlers/create-order.handler
-      Runtime: nodejs22.x
       Timeout: 15
-      MemorySize: 256
       Environment:
         Variables:
           PRODUCTS_TABLE: !Ref ProductsTable
@@ -167,9 +231,7 @@ Resources:
   ListOrdersFunction:
     Type: AWS::Serverless::Function
     Properties:
-      CodeUri: backend/
       Handler: src/handlers/list-orders.handler
-      Runtime: nodejs22.x
       Timeout: 10
       Environment: {Variables: {ORDERS_TABLE: !Ref OrdersTable}}
       Policies:
@@ -181,9 +243,7 @@ Resources:
   AdminCreateProductFunction:
     Type: AWS::Serverless::Function
     Properties:
-      CodeUri: backend/
       Handler: src/handlers/admin-create-product.handler
-      Runtime: nodejs22.x
       Timeout: 10
       Environment: {Variables: {PRODUCTS_TABLE: !Ref ProductsTable}}
       Policies:
@@ -195,11 +255,9 @@ Resources:
   OrderWorkerFunction:
     Type: AWS::Serverless::Function
     Properties:
-      CodeUri: backend/
       Handler: src/handlers/order-worker.handler
-      Runtime: nodejs22.x
       Timeout: 30
-      Environment: {Variables: {ORDERS_TABLE: !Ref OrdersTable}}
+      Environment: {Variables: {ORDERS_TABLE: !Ref OrdersTable, PROCESSING_DELAY_MS: '1500'}}
       Policies:
         - DynamoDBCrudPolicy: {TableName: !Ref OrdersTable}
       Events:
@@ -216,7 +274,9 @@ Resources:
             {"type":"metric","x":0,"y":0,"width":12,"height":6,"properties":{"metrics":[["AWS/Lambda","Invocations","FunctionName","${ListProductsFunction}"],["AWS/Lambda","Invocations","FunctionName","${CreateOrderFunction}"],["AWS/Lambda","Invocations","FunctionName","${OrderWorkerFunction}"]],"period":60,"stat":"Sum","region":"${AWS::Region}","title":"Lambda invocations"}},
             {"type":"metric","x":12,"y":0,"width":12,"height":6,"properties":{"metrics":[["AWS/Lambda","Errors","FunctionName","${ListProductsFunction}"],["AWS/Lambda","Errors","FunctionName","${CreateOrderFunction}"],["AWS/Lambda","Errors","FunctionName","${OrderWorkerFunction}"]],"period":60,"stat":"Sum","region":"${AWS::Region}","title":"Lambda errors"}},
             {"type":"metric","x":0,"y":6,"width":12,"height":6,"properties":{"metrics":[["AWS/Lambda","Duration","FunctionName","${ListProductsFunction}",{"stat":"Average"}],["AWS/Lambda","Duration","FunctionName","${CreateOrderFunction}",{"stat":"Average"}]],"period":60,"region":"${AWS::Region}","title":"Lambda duration"}},
-            {"type":"metric","x":12,"y":6,"width":12,"height":6,"properties":{"metrics":[["AWS/Lambda","ConcurrentExecutions","FunctionName","${ListProductsFunction}"],["AWS/Lambda","ConcurrentExecutions","FunctionName","${CreateOrderFunction}"]],"period":60,"stat":"Maximum","region":"${AWS::Region}","title":"Lambda concurrency"}}
+            {"type":"metric","x":12,"y":6,"width":12,"height":6,"properties":{"metrics":[["AWS/Lambda","ConcurrentExecutions","FunctionName","${ListProductsFunction}"],["AWS/Lambda","ConcurrentExecutions","FunctionName","${CreateOrderFunction}"]],"period":60,"stat":"Maximum","region":"${AWS::Region}","title":"Lambda concurrency"}},
+            {"type":"metric","x":0,"y":12,"width":12,"height":6,"properties":{"metrics":[["AWS/ApiGateway","Count","ApiName","${AWS::StackName}-api","Stage","${Stage}"],["AWS/ApiGateway","4XXError","ApiName","${AWS::StackName}-api","Stage","${Stage}"],["AWS/ApiGateway","5XXError","ApiName","${AWS::StackName}-api","Stage","${Stage}"]],"period":60,"stat":"Sum","region":"${AWS::Region}","title":"API Gateway requests and errors"}},
+            {"type":"metric","x":12,"y":12,"width":12,"height":6,"properties":{"metrics":[["AWS/SQS","ApproximateNumberOfMessagesVisible","QueueName","${OrderQueue.QueueName}"],["AWS/SQS","ApproximateNumberOfMessagesVisible","QueueName","${OrderDeadLetterQueue.QueueName}"],["AWS/Lambda","Throttles","FunctionName","${CreateOrderFunction}"]],"period":60,"stat":"Maximum","region":"${AWS::Region}","title":"Order queue depth, DLQ and throttles"}}
           ]
         }
   WorkerErrorAlarm:
@@ -232,6 +292,38 @@ Resources:
       Threshold: 1
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+  DeadLetterQueueAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: CloudCart orders failed processing and reached the dead-letter queue
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{Name: QueueName, Value: !GetAtt OrderDeadLetterQueue.QueueName}]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+  ApiServerErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: CloudCart API is returning 5XX errors
+      Namespace: AWS/ApiGateway
+      MetricName: 5XXError
+      Dimensions:
+        - {Name: ApiName, Value: !Sub '${AWS::StackName}-api'}
+        - {Name: Stage, Value: !Ref Stage}
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
 Outputs:
   ApiUrl: {Description: API base URL, Value: !Sub 'https://${Api}.execute-api.${AWS::Region}.${AWS::URLSuffix}/${Stage}'}
   UserPoolId: {Value: !Ref UserPool}
@@ -242,3 +334,6 @@ Outputs:
   ProductsTableName: {Value: !Ref ProductsTable}
   OrdersTableName: {Value: !Ref OrdersTable}
   OrderQueueUrl: {Value: !Ref OrderQueue}
+  OrderDeadLetterQueueUrl: {Value: !Ref OrderDeadLetterQueue}
+  AlarmTopicArn: {Value: !Ref AlarmTopic}
+  DashboardUrl: {Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=cloudcart-${Stage}'}

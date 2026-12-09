@@ -1,1 +1,15 @@
-{"name":"cloudcart","private":true,"version":"1.0.0","scripts":{"build":"sam build","deploy":"sam deploy","test":"npm --prefix backend test && npm --prefix frontend run build"}}
+{
+  "name": "cloudcart",
+  "private": true,
+  "version": "1.0.0",
+  "scripts": {
+    "install:all": "npm --prefix backend install && npm --prefix frontend install",
+    "test": "npm --prefix backend test && npm --prefix frontend run build",
+    "build": "sam build",
+    "deploy": "sam build && sam deploy",
+    "seed": "node scripts/seed-products.mjs",
+    "smoke": "node scripts/smoke-test.mjs",
+    "loadtest": "node scripts/load-test.mjs",
+    "dev": "npm --prefix frontend run dev"
+  }
+}

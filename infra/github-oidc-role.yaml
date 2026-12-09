@@ -1,0 +1,81 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  One-time setup for CloudCart CI/CD. Creates the GitHub Actions OIDC identity provider (optional)
+  and an IAM role that only workflows from one GitHub repository's main branch can assume.
+  Deploy once with the AWS CLI, then save the RoleArn output as the AWS_ROLE_ARN GitHub secret.
+Parameters:
+  GitHubOrg:
+    Type: String
+    Description: GitHub user or organisation that owns the repository (e.g. my-user)
+  GitHubRepo:
+    Type: String
+    Description: Repository name (e.g. CloudCart-AWS-Project)
+  AppStackName:
+    Type: String
+    Default: cloudcart
+    Description: Name of the application stack the role is allowed to manage
+  CreateOidcProvider:
+    Type: String
+    AllowedValues: ['true', 'false']
+    Default: 'true'
+    Description: Set to false if token.actions.githubusercontent.com already exists in this account
+Conditions:
+  CreateProvider: !Equals [!Ref CreateOidcProvider, 'true']
+Resources:
+  GitHubOidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: CreateProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+      ThumbprintList: [6938fd4d98bab03faadb97b34396831e3780aea1]
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: Assumed by GitHub Actions to deploy CloudCart
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com'
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+              StringLike:
+                # The workflow's deploy job runs in the "production" environment on main.
+                token.actions.githubusercontent.com:sub:
+                  - !Sub 'repo:${GitHubOrg}/${GitHubRepo}:ref:refs/heads/main'
+                  - !Sub 'repo:${GitHubOrg}/${GitHubRepo}:environment:production'
+      ManagedPolicyArns:
+        # Covers CloudFormation, Lambda, API Gateway, DynamoDB, SQS, SNS, S3, CloudFront, Cognito, CloudWatch.
+        # PowerUserAccess deliberately excludes IAM; the scoped IAM statement below adds only what SAM needs.
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/PowerUserAccess'
+      Policies:
+        - PolicyName: cloudcart-sam-iam
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ManageAppFunctionRoles
+                Effect: Allow
+                Action:
+                  - iam:CreateRole
+                  - iam:DeleteRole
+                  - iam:GetRole
+                  - iam:TagRole
+                  - iam:UntagRole
+                  - iam:UpdateRole
+                  - iam:UpdateAssumeRolePolicy
+                  - iam:AttachRolePolicy
+                  - iam:DetachRolePolicy
+                  - iam:PutRolePolicy
+                  - iam:DeleteRolePolicy
+                  - iam:GetRolePolicy
+                  - iam:PassRole
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AppStackName}-*'
+Outputs:
+  RoleArn:
+    Description: Save as the AWS_ROLE_ARN GitHub repository secret
+    Value: !GetAtt DeployRole.Arn

@@ -37,10 +37,28 @@ Backend compute is FaaS; database, identity, queue, API, and monitoring are mana
 Public cloud, because resources run in AWS and are accessed over the internet.
 
 **13. What happens if a queue message fails?**  
-The Lambda event source mapping retries the message according to SQS/Lambda behavior. For production, configure a dead-letter queue and alarms for age/depth.
+The worker reports only the failed record (partial batch response), so SQS makes it visible again and retries it. After three failed receives it moves to the dead-letter queue, which triggers a CloudWatch alarm and an SNS email. The worker's updates are conditional, so a message processed twice does not corrupt the order.
 
 **14. How do users see only their own orders?**  
 The API obtains the Cognito subject claim from the validated request context and queries the orders table using that user ID as the partition key.
 
 **15. What would you improve for production?**  
-Add a dead-letter queue, idempotency keys, inventory reservation, stronger rate limiting/WAF, structured tracing, a hosted payment provider, and more comprehensive automated tests.
+Client idempotency keys for checkout, inventory reservation, AWS WAF, CORS restricted to the CloudFront domain, a hosted payment provider, end-to-end browser tests, and a separate staging stack.
+
+**16. Can a user change the price in the browser?**  
+No. The client sends only product IDs and quantities; the Lambda function reads every price from DynamoDB and computes the total server-side.
+
+**17. Why do CORS preflight requests bypass the Cognito authorizer?**  
+Browsers send the `OPTIONS` preflight without the Authorization header. If the authorizer protected it, every authenticated call would fail in the browser. Preflights carry no data and invoke no Lambda.
+
+**18. How is the order status updated?**  
+`POST /orders` writes `QUEUED` and sends an SQS message. The worker sets `PROCESSING`, then `CONFIRMED`, with conditional writes. The storefront polls `GET /orders` until the status is final.
+
+**19. How are admins different from customers?**  
+Admins are members of the Cognito `Admins` group. The group appears in the ID token's `cognito:groups` claim; the API returns 403 to anyone else. The UI hides the admin form, but the API check is what enforces it.
+
+**20. How does CI/CD authenticate to AWS without stored keys?**  
+GitHub issues a short-lived OIDC token for the workflow run. AWS STS exchanges it for temporary credentials of an IAM role whose trust policy only accepts this repository's main branch / production environment.
+
+**21. What stops someone from running up your bill?**  
+API Gateway stage throttling (50 req/s, burst 100), request validation, pay-per-request services, an AWS Budget alert, and the load-test script's hard caps.
