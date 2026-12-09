@@ -1,39 +1,94 @@
-name: Deploy CloudCart
+name: CloudCart CI/CD
 on:
+  pull_request:
   push:
     branches: [main]
   workflow_dispatch:
 permissions:
-  id-token: write
   contents: read
+concurrency:
+  group: cloudcart-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  STACK_NAME: cloudcart
+
 jobs:
-  deploy:
+  test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with: {node-version: '22'}
       - uses: aws-actions/setup-sam@v2
+        with: {use-installer: true}
+      - name: Install dependencies
+        run: |
+          npm --prefix backend ci
+          npm --prefix frontend ci
+      - name: Backend unit tests
+        run: npm --prefix backend test
+      - name: Frontend type-check and build
+        run: npm --prefix frontend run build
+      - name: Validate SAM template
+        run: sam validate --lint --region us-east-1
+
+  deploy:
+    needs: test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      id-token: write   # GitHub OIDC -> short-lived AWS credentials, no stored access keys
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: '22'}
+      - uses: aws-actions/setup-sam@v2
+        with: {use-installer: true}
       - uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ${{ secrets.AWS_REGION }}
-      - name: Install and test
+      - name: Build backend
         run: |
-          npm --prefix frontend install
-          npm --prefix backend install
-          npm --prefix frontend run build
-          npm --prefix backend test
+          npm --prefix backend ci --omit=dev
+          sam build
       - name: Deploy infrastructure
-        run: sam deploy --no-confirm-changeset --no-fail-on-empty-changeset --stack-name cloudcart --region "${{ secrets.AWS_REGION }}" --resolve-s3 --capabilities CAPABILITY_IAM --parameter-overrides Stage=prod
+        run: >
+          sam deploy --no-confirm-changeset --no-fail-on-empty-changeset
+          --stack-name "$STACK_NAME" --region "${{ secrets.AWS_REGION }}"
+          --resolve-s3 --capabilities CAPABILITY_IAM
+          --parameter-overrides Stage=prod AlarmEmail="${{ secrets.ALARM_EMAIL }}"
+      - name: Read stack outputs
+        id: outputs
+        run: |
+          out() { aws cloudformation describe-stacks --stack-name "$STACK_NAME" --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text; }
+          {
+            echo "api_url=$(out ApiUrl)"
+            echo "user_pool_id=$(out UserPoolId)"
+            echo "client_id=$(out UserPoolClientId)"
+            echo "bucket=$(out FrontendBucketName)"
+            echo "distribution=$(out CloudFrontDistributionId)"
+            echo "site=$(out CloudFrontUrl)"
+          } >> "$GITHUB_OUTPUT"
       - name: Build frontend
         env:
-          VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
-          VITE_COGNITO_USER_POOL_ID: ${{ secrets.VITE_COGNITO_USER_POOL_ID }}
-          VITE_COGNITO_CLIENT_ID: ${{ secrets.VITE_COGNITO_CLIENT_ID }}
+          VITE_API_BASE_URL: ${{ steps.outputs.outputs.api_url }}
+          VITE_COGNITO_USER_POOL_ID: ${{ steps.outputs.outputs.user_pool_id }}
+          VITE_COGNITO_CLIENT_ID: ${{ steps.outputs.outputs.client_id }}
           VITE_AWS_REGION: ${{ secrets.AWS_REGION }}
-        run: npm --prefix frontend run build
+        run: |
+          npm --prefix frontend ci
+          npm --prefix frontend run build
       - name: Upload frontend
-        run: aws s3 sync frontend/dist "s3://${{ secrets.FRONTEND_BUCKET_NAME }}" --delete
+        run: |
+          # Hashed assets can be cached for a long time; index.html must always be revalidated.
+          aws s3 sync frontend/dist "s3://${{ steps.outputs.outputs.bucket }}" --delete --exclude index.html --cache-control "public,max-age=31536000,immutable"
+          aws s3 cp frontend/dist/index.html "s3://${{ steps.outputs.outputs.bucket }}/index.html" --cache-control "no-cache"
       - name: Invalidate CloudFront
-        run: aws cloudfront create-invalidation --distribution-id "${{ secrets.CLOUDFRONT_DISTRIBUTION_ID }}" --paths '/*'
+        run: aws cloudfront create-invalidation --distribution-id "${{ steps.outputs.outputs.distribution }}" --paths '/*'
+      - name: Smoke test
+        run: API_BASE_URL="${{ steps.outputs.outputs.api_url }}" node scripts/smoke-test.mjs
+      - name: Summary
+        run: echo "Deployed to ${{ steps.outputs.outputs.site }}" >> "$GITHUB_STEP_SUMMARY"
