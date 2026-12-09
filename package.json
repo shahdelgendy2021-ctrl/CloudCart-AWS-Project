@@ -1,1 +1,1 @@
-{"name":"cloudcart","private":true,"version":"1.0.0","scripts":{"build":"sam build","deploy":"sam deploy","test":"npm --prefix backend test && npm --prefix frontend run build"}}
+{"name":"cloudcart-backend","version":"1.0.0","private":true,"type":"commonjs","scripts":{"test":"node --test"},"dependencies":{"@aws-sdk/client-dynamodb":"^3.800.0","@aws-sdk/client-sqs":"^3.800.0","@aws-sdk/lib-dynamodb":"^3.800.0"}}

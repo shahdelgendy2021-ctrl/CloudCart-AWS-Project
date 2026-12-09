@@ -1,0 +1,6 @@
+[
+ {"productId":"p-1001","name":"Everyday Backpack","category":"Accessories","price":850,"description":"A practical everyday backpack.","imageUrl":"https://images.unsplash.com/photo-1553062407-98eeb64c6a62?w=700","active":true},
+ {"productId":"p-1002","name":"Classic Sneakers","category":"Shoes","price":1250,"description":"Comfortable casual sneakers.","imageUrl":"https://images.unsplash.com/photo-1542291026-7eec264c27ff?w=700","active":true},
+ {"productId":"p-1003","name":"Minimal Watch","category":"Accessories","price":1750,"description":"A clean everyday watch design.","imageUrl":"https://images.unsplash.com/photo-1523275335684-37898b6baf30?w=700","active":true},
+ {"productId":"p-1004","name":"Cotton Hoodie","category":"Clothing","price":990,"description":"Soft cotton hoodie for daily wear.","imageUrl":"https://images.unsplash.com/photo-1556821840-3a63f95609a7?w=700","active":true}
+]
