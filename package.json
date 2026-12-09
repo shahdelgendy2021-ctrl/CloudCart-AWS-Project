@@ -1,0 +1,1 @@
+{"name":"cloudcart","private":true,"version":"1.0.0","scripts":{"build":"sam build","deploy":"sam deploy","test":"npm --prefix backend test && npm --prefix frontend run build"}}

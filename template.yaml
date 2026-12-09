@@ -1,0 +1,244 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: CloudCart serverless e-commerce coursework application
+Parameters:
+  Stage:
+    Type: String
+    Default: prod
+Resources:
+  ProductsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: productId, AttributeType: S}]
+      KeySchema: [{AttributeName: productId, KeyType: HASH}]
+      SSESpecification: {SSEEnabled: true}
+  OrdersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: userId, AttributeType: S}
+        - {AttributeName: orderId, AttributeType: S}
+      KeySchema:
+        - {AttributeName: userId, KeyType: HASH}
+        - {AttributeName: orderId, KeyType: RANGE}
+      SSESpecification: {SSEEnabled: true}
+  OrderQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 60
+      MessageRetentionPeriod: 345600
+      SqsManagedSseEnabled: true
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub cloudcart-users-${Stage}
+      AutoVerifiedAttributes: [email]
+      UsernameAttributes: [email]
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 10
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+      AccountRecoverySetting:
+        RecoveryMechanisms: [{Name: verified_email, Priority: 1}]
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: cloudcart-web
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false
+      ExplicitAuthFlows: [ALLOW_USER_SRP_AUTH, ALLOW_USER_PASSWORD_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
+      PreventUserExistenceErrors: ENABLED
+  Api:
+    Type: AWS::Serverless::Api
+    Properties:
+      StageName: !Ref Stage
+      Cors:
+        AllowMethods: "'GET,POST,OPTIONS'"
+        AllowHeaders: "'Content-Type,Authorization'"
+        AllowOrigin: "'*'"
+      Auth:
+        DefaultAuthorizer: CognitoAuthorizer
+        Authorizers:
+          CognitoAuthorizer:
+            UserPoolArn: !GetAtt UserPool.Arn
+        # Public product catalogue explicitly opts out below.
+  FrontendBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+  CloudFrontOAC:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub cloudcart-oac-${Stage}
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+  CloudFrontDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        DefaultRootObject: index.html
+        HttpVersion: http2
+        PriceClass: PriceClass_100
+        Origins:
+          - Id: S3Origin
+            DomainName: !GetAtt FrontendBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt CloudFrontOAC.Id
+            S3OriginConfig: {OriginAccessIdentity: ''}
+        DefaultCacheBehavior:
+          TargetOriginId: S3Origin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS]
+          CachedMethods: [GET, HEAD]
+          ForwardedValues: {QueryString: false, Cookies: {Forward: none}}
+          Compress: true
+        CustomErrorResponses:
+          - ErrorCode: 403
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+          - ErrorCode: 404
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+  FrontendBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FrontendBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudFrontReadOnly
+            Effect: Allow
+            Principal: {Service: cloudfront.amazonaws.com}
+            Action: s3:GetObject
+            Resource: !Sub '${FrontendBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${CloudFrontDistribution}'
+  ListProductsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/
+      Handler: src/handlers/list-products.handler
+      Runtime: nodejs22.x
+      Timeout: 10
+      MemorySize: 256
+      Environment: {Variables: {PRODUCTS_TABLE: !Ref ProductsTable}}
+      Policies:
+        - DynamoDBReadPolicy: {TableName: !Ref ProductsTable}
+      Events:
+        ListProducts:
+          Type: Api
+          Properties: {RestApiId: !Ref Api, Path: /products, Method: GET, Auth: {Authorizer: NONE}}
+  CreateOrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/
+      Handler: src/handlers/create-order.handler
+      Runtime: nodejs22.x
+      Timeout: 15
+      MemorySize: 256
+      Environment:
+        Variables:
+          PRODUCTS_TABLE: !Ref ProductsTable
+          ORDERS_TABLE: !Ref OrdersTable
+          ORDER_QUEUE_URL: !Ref OrderQueue
+      Policies:
+        - DynamoDBReadPolicy: {TableName: !Ref ProductsTable}
+        - DynamoDBCrudPolicy: {TableName: !Ref OrdersTable}
+        - SQSSendMessagePolicy: {QueueName: !GetAtt OrderQueue.QueueName}
+      Events:
+        CreateOrder:
+          Type: Api
+          Properties: {RestApiId: !Ref Api, Path: /orders, Method: POST}
+  ListOrdersFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/
+      Handler: src/handlers/list-orders.handler
+      Runtime: nodejs22.x
+      Timeout: 10
+      Environment: {Variables: {ORDERS_TABLE: !Ref OrdersTable}}
+      Policies:
+        - DynamoDBReadPolicy: {TableName: !Ref OrdersTable}
+      Events:
+        ListOrders:
+          Type: Api
+          Properties: {RestApiId: !Ref Api, Path: /orders, Method: GET}
+  AdminCreateProductFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/
+      Handler: src/handlers/admin-create-product.handler
+      Runtime: nodejs22.x
+      Timeout: 10
+      Environment: {Variables: {PRODUCTS_TABLE: !Ref ProductsTable}}
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref ProductsTable}
+      Events:
+        AdminCreateProduct:
+          Type: Api
+          Properties: {RestApiId: !Ref Api, Path: /admin/products, Method: POST}
+  OrderWorkerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/
+      Handler: src/handlers/order-worker.handler
+      Runtime: nodejs22.x
+      Timeout: 30
+      Environment: {Variables: {ORDERS_TABLE: !Ref OrdersTable}}
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref OrdersTable}
+      Events:
+        OrderQueueEvent:
+          Type: SQS
+          Properties: {Queue: !GetAtt OrderQueue.Arn, BatchSize: 5, FunctionResponseTypes: [ReportBatchItemFailures]}
+  CloudCartDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub cloudcart-${Stage}
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {"type":"metric","x":0,"y":0,"width":12,"height":6,"properties":{"metrics":[["AWS/Lambda","Invocations","FunctionName","${ListProductsFunction}"],["AWS/Lambda","Invocations","FunctionName","${CreateOrderFunction}"],["AWS/Lambda","Invocations","FunctionName","${OrderWorkerFunction}"]],"period":60,"stat":"Sum","region":"${AWS::Region}","title":"Lambda invocations"}},
+            {"type":"metric","x":12,"y":0,"width":12,"height":6,"properties":{"metrics":[["AWS/Lambda","Errors","FunctionName","${ListProductsFunction}"],["AWS/Lambda","Errors","FunctionName","${CreateOrderFunction}"],["AWS/Lambda","Errors","FunctionName","${OrderWorkerFunction}"]],"period":60,"stat":"Sum","region":"${AWS::Region}","title":"Lambda errors"}},
+            {"type":"metric","x":0,"y":6,"width":12,"height":6,"properties":{"metrics":[["AWS/Lambda","Duration","FunctionName","${ListProductsFunction}",{"stat":"Average"}],["AWS/Lambda","Duration","FunctionName","${CreateOrderFunction}",{"stat":"Average"}]],"period":60,"region":"${AWS::Region}","title":"Lambda duration"}},
+            {"type":"metric","x":12,"y":6,"width":12,"height":6,"properties":{"metrics":[["AWS/Lambda","ConcurrentExecutions","FunctionName","${ListProductsFunction}"],["AWS/Lambda","ConcurrentExecutions","FunctionName","${CreateOrderFunction}"]],"period":60,"stat":"Maximum","region":"${AWS::Region}","title":"Lambda concurrency"}}
+          ]
+        }
+  WorkerErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: CloudCart order worker errors exceed threshold
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref OrderWorkerFunction}]
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+Outputs:
+  ApiUrl: {Description: API base URL, Value: !Sub 'https://${Api}.execute-api.${AWS::Region}.${AWS::URLSuffix}/${Stage}'}
+  UserPoolId: {Value: !Ref UserPool}
+  UserPoolClientId: {Value: !Ref UserPoolClient}
+  FrontendBucketName: {Value: !Ref FrontendBucket}
+  CloudFrontDistributionId: {Value: !Ref CloudFrontDistribution}
+  CloudFrontUrl: {Description: Public storefront URL, Value: !Sub 'https://${CloudFrontDistribution.DomainName}'}
+  ProductsTableName: {Value: !Ref ProductsTable}
+  OrdersTableName: {Value: !Ref OrdersTable}
+  OrderQueueUrl: {Value: !Ref OrderQueue}
